@@ -1,16 +1,16 @@
 # Báo cáo Day 25: SRE cho dịch vụ LLM
 
-Họ tên: _(điền)_ · MSSV: _(điền)_ · Máy đo (CPU, số lõi, OS, Python): _(điền)_
+Họ tên: Lưu Văn Việt Đức · MSSV: 2A202603445 · Máy đo (CPU, số lõi, OS, Python): 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (8 cores / 16 logical), NVIDIA GeForce GTX 1650 Max-Q, Windows, Python 3.12.10
 
 Mọi số liệu dẫn kèm đường dẫn tệp trong `results/`.
 
 ## Phần A: SLI, SLO và baseline
 
-**A1.** SLI đã chọn và lý do tách TTFT/TPOT: _(điền)_
+**A1.** SLI đã chọn và lý do tách TTFT/TPOT: Chọn 3 SLI cốt lõi cho `cskh-agent-gateway` (`submission/slo.json`, `results/baseline.json`): **Availability** (`success_rate = 1.0`, `good_rate = 1.0`, ngưỡng SLO `0.99` trong cửa sổ 30 ngày), **TTFT** (`p50 = 140.0 ms`, `p95 = 187.0 ms`, `p99 = 266.0 ms` trên `results/baseline.json`, ngưỡng SLO `ttft_p95_ms <= 800`), và **TPOT** (`p50 = 8.55 ms`, `p95 = 8.58 ms` trên `results/baseline.json`). Cần tách TTFT khỏi TPOT vì streaming LLM có hai giai đoạn vật lý khác nhau: **TTFT** phản ánh thời gian chờ xếp hàng, tiền xử lý prompt và độ trễ do retry/rate-limit trước khi có token đầu tiên; **TPOT** phản ánh tốc độ sinh token liên tục theo năng lực decode trên slot của model—một request có thể có TTFT thấp nhưng TPOT chậm do tranh chấp compute khi sinh nhiều token, hoặc ngược lại có TPOT đều nhưng TTFT cao vì kẹt hàng đợi.
 
-**A2.** p95 TTFT tự tính và so với `results/baseline.json`: _(điền)_
+**A2.** p95 TTFT tự tính và so với `results/baseline.json`: Tính trực tiếp từ `results/baseline.requests.jsonl` trên `n = 137` bản ghi có `status == 200` theo công thức 0-indexed nearest-rank của `vlab/gateway.py` (`sorted(ttft)[min(len(ttft) - 1, int(0.95 * len(ttft)))]`) cho kết quả **`187.0 ms`**, khớp hoàn toàn với `ttft_ms.p95 = 187.0` trong `results/baseline.json` (và trùng với phân vị thứ 95 theo `statistics.quantiles(ttft, n=100)[94] = 187.00` trên tập mẫu này; trên mẫu khác, công thức nearest-rank cắt bậc rời rạc không nội suy giữa hai phần tử). File `results/baseline.spans.jsonl` cũng ghi nhận đầy đủ các thuộc tính GenAI semconv (`gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `http.response.status_code`, `app.tenant`, `app.attempts`).
 
-**A3.** Error budget 30 ngày (phút, số request lỗi ở 300 req/phút): _(điền)_
+**A3.** Error budget 30 ngày (phút, số request lỗi ở 300 req/phút): Với `availability = 0.99` (`submission/slo.json`), tỷ lệ lỗi cho phép trong 30 ngày là `1 - 0.99 = 0.01` (`1%`). Tổng thời gian 30 ngày là `30 * 24 * 60 = 43,200` phút, nên error budget theo thời gian là **`432` phút** (`0.01 * 43,200`). Ở lưu lượng ổn định `300 req/phút` (`300 * 43,200 = 12,960,000` request trong 30 ngày), số request lỗi tối đa cho phép là **`129,600` request** (`0.01 * 12,960,000`, tương đương trung bình `3` request lỗi/phút).
 
 ## Phần B: Resilience dưới chaos
 
@@ -18,37 +18,44 @@ Mọi số liệu dẫn kèm đường dẫn tệp trong `results/`.
 
 | Thay đổi | errors: success / p95 / amp | outage: success / p95 / amp | ratelimit: success / p95 / amp |
 |---|---|---|---|
-| starter (`results/before/chaos.json`) | _(điền)_ | _(điền)_ | _(điền)_ |
-| _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ |
+| starter (`results/before/chaos.json`) | `0.7681` / `172.0 ms` / `x1.0` | `0.0` / `None` / `x1.0` | `0.8519` / `187.0 ms` / `x1.0` |
+| retry (`is_retryable`, `backoff_delay`, `max_attempts=2`), `CircuitBreaker` (`threshold=3`, `reset_s=2.0`, 1 probe `half-open`), `fallback_model="fallback-small"` (`results/chaos.json`) | `1.0` / `172.0 ms` / `x1.29` | `1.0` / `94.0 ms` / `x1.174` | `0.8519` / `343.0 ms` / `x1.272` |
 
-**B2.** Status được retry và lý do: _(điền)_
+**B2.** Status được retry và lý do: Retry các mã lỗi tạm thời có thể phục hồi: `429` (rate limit/ITPM tạm thời) và `5xx` (`500`, `502`, `503`, `504` — lỗi máy chủ/gateway tạm thời). Không retry lỗi client cố định (`400`, `401`, `403`, `404`) vì gọi lại không đổi kết quả nhưng tăng tải và khuếch đại số lời gọi (`amplification`). Với `max_attempts = 2` (tối đa 1 lần thử lại), `chaos/errors` (`results/chaos.json`) đạt `success_rate = 1.0` và `amplification = 1.29` (`<= 1.6`).
 
-**B3.** Đánh đổi `retry-after` với TTFT ở `ratelimit`: _(điền)_
+**B3.** Đánh đổi `retry-after` với TTFT ở `ratelimit`: Khi tôn trọng `retry-after` có giới hạn trần (`_MAX_BACKOFF_CAP_S = 0.25` s) và dùng full jitter qua `rng`, ở kịch bản `ratelimit` (`results/chaos.json` so với `results/before/chaos.json`), `p95 TTFT` tăng từ `187.0 ms` lên `343.0 ms` (vẫn nằm dưới trần SLO `800 ms`) và `amplification` là `1.272`, trong khi `success_rate` giữ ở `0.8519` do giới hạn ITPM (`15k`/key) phía provider. Nếu tăng thời gian chờ `retry-after` lớn hơn nữa mà không kẹp trần, `success_rate` có thể nhích thêm nhưng `p95 TTFT` sẽ tăng cao hơn và dễ chạm ngưỡng `800 ms`.
 
 ## Phần C: Công bằng giữa tenant và load shedding
 
-**C1.** Cách chọn `tenant_rate_per_s`, `tenant_burst`: _(điền)_
+**C1.** Cách chọn `tenant_rate_per_s`, `tenant_burst`: Chọn `tenant_rate_per_s = 10.0` và `tenant_burst = 12` (`submission/policy.py`, đối chiếu `results/fairness.json` và `results/before/fairness.json`). Mức `10.0 req/s` đủ cho `shop` (`5 req/s` ở `fairness`, `8 req/s` ở `baseline`/`chaos`) hoạt động thoải mái, trong khi chặn phần lưu lượng vượt mức của `noisy` (`30 req/s`), còn `burst = 12` cho phép các nhịp burst ngắn của tenant hợp lệ đi qua mà không làm tràn slot `main-large`.
 
-**C2.** 503 sớm so với xếp hàng, số `shop`/`noisy` trước và sau: _(điền)_
+**C2.** 503 sớm so với xếp hàng, số `shop`/`noisy` trước và sau: `should_shed` (`submission/policy.py`) trả `True` (phản hồi `503` sớm thay vì xếp hàng chờ quá hạn) khi `inflight >= max_inflight` (`12`) hoặc `recent_p95_ttft_ms >= 650.0` ms. Trong `results/before/fairness.json` (341 req: `shop` 36, `noisy` 305): `shop` có `success_rate = 1.0` (`200: 36`) nhưng `good_rate = 0.1111` và `p95 TTFT = 9907.0 ms` do xếp hàng dài; `noisy` có `success_rate = 0.9049` (`200: 276`, `429: 29`) nhưng `good_rate = 0.059` (`p95 TTFT = 9828.0 ms`). Sau khi bật `TokenBucket` và `should_shed` (`results/fairness.json`, 341 req): `shop` đạt `good_rate = 0.9444` (`p95 TTFT = 359.0 ms`, `200: 34`, `503: 2`), còn `noisy` giảm xuống `good_rate = 0.3475` (`p95 TTFT = 438.0 ms`, `200: 106`, `429: 194`, `503: 5`)—đổi lại vài `503` fast-fail để giữ độ trễ thấp và `good_rate` cao cho `shop`.
 
-**C3.** Token bucket khi có nhiều replica và bản production: _(điền)_
+**C3.** Token bucket khi có nhiều replica và bản production: `TokenBucket` hiện tại là bộ đếm tại tiến trình (`in-memory` + `threading.Lock`) cho từng replica, nên với $N$ replica thì hạn mức tổng thực tế của một tenant có thể lên tới khoảng $N \times \text{tenant\_rate\_per\_s}$ nếu không đồng bộ. Trong bản production có nhiều replica, cần dùng rate limiter phân tán/tập trung (ví dụ Redis + Lua script nguyên tử hoặc API gateway/edge rate limit) kết hợp token bucket cục bộ làm lớp bảo vệ dự phòng khi mất kết nối tới store trung tâm.
 
 ## Phần D: Capacity, đầu gối, Little's law
 
-**D1.** Đầu gối trước và sau, goodput theo offered: _(điền)_
+**D1.** Đầu gối trước và sau, goodput theo offered: Từ `results/ramp.csv` và `results/ramp_meta.json`, điểm bắt đầu giảm `good_rate` dưới `1.0` (`first_step_below_slo_rps`) là `16 req/s` (`good_rate = 0.9333`, `p95 TTFT = 469.0 ms`), và đỉnh `max_goodput_rps` đạt **`16.67 req/s`** tại `24 req/s` (`good_rate = 0.6897`, `p95 TTFT = 516.0 ms`) và giữ nguyên ở `28 req/s` (`goodput_rps = 16.67`, `good_rate = 0.565`, `p95 TTFT = 516.0 ms`, `p50 TTFT = 437.0 ms`). Diễn biến `goodput_rps` theo `offered_rps` (`4, 8, 12, 16, 20, 24, 28`) trên `results/ramp.csv` là: `3.5`, `6.33`, `11.83`, `16.33`, `16.33`, `16.67`, `16.67` req/s—nhờ load shedding nên không bị sụp đổ (collapse) khi tải tăng lên `28 req/s` và giữ `p95 TTFT` quanh `516.0 ms <= 800 ms`.
 
-**D2.** Kiểm Little's law: _(điền)_
+**D2.** Kiểm Little's law: Theo định luật Little $L = \lambda \times W$ (số request trung bình trong hệ thống $L$ bằng thông lượng $\lambda$ nhân thời gian lưu trung bình $W$). Lấy mốc `offered_rps = 12` trên `results/ramp.csv` (`goodput_rps` $\approx 11.83\text{ req/s}$, `ttft_p50_ms = 157.0 ms = 0.157 s`, cộng thêm thời gian decode tùy số token sinh ra): với $\lambda \approx 11.83\text{ req/s}$ và thời gian xử lý/trễ cỡ $0.157\text{–}0.25\text{ s}$, số request đồng thời trung bình ước lượng khoảng $1.9\text{–}3.0$ request; khi tải lên `28 req/s` (`goodput_rps = 16.67 req/s`, `ttft_p50_ms = 437.0 ms = 0.437 s`), $L$ tăng rõ rệt và chạm trần `max_inflight = 12` (`submission/policy.py`), kích hoạt shedding để khống chế hàng đợi.
 
-**D3.** Số replica cho 60 req/s và giả định: _(điền)_
+**D3.** Số replica cho 60 req/s và giả định: Với `max_goodput_rps = 16.67 req/s` đo được trên `results/ramp_meta.json` (`results/ramp.csv`) cho một instance/gateway cấu hình hiện tại ở mức `p95 TTFT <= 800 ms`, để phục vụ tải mục tiêu `60 req/s` cần tối thiểu $\lceil 60 / 16.67 \rceil = 4$ replica, và nên đặt **5 replica** (khoảng $83.35\text{ req/s}$ tổng năng lực đỉnh) để có biên dự phòng khoảng 25–30% cho burst và biến động độ trễ. Giả định: tải phân bổ đều giữa các replica, tỷ lệ prompt/token đầu ra tương đương `ramp`, và tài nguyên CPU/GPU/provider backend mở rộng tuyến tính theo số replica.
 
 ## Phần E: Cảnh báo, runbook, postmortem
 
-**E1.** Ngưỡng và % budget mỗi rule: _(điền)_
+**E1.** Ngưỡng và % budget mỗi rule: Dựa trên `results/alerts.json` (cửa sổ 30 ngày, SLO `availability = 0.99`, error budget `0.0100` = `432` phút / `129,600` request ở `300 req/phút`), luật mặc định `error-rate-5m` (`long_window_min = 5`, `short_window_min = 5`, `burn_rate = 1.0`, `severity = page`) hiện gây báo động nhiễu (`noise_pages = 5`) và page cả `blip` (`budget_consumed = 0.0029`, `3` phút, `error_ratio = 0.3`) lẫn `chronic` (`budget_consumed = 0.1913`, `4320` phút, `error_ratio = 0.02`, `expected = ticket`). Thiết kế đa tầng chuẩn cho SLO 30 ngày gồm:
+- **Fast burn (`severity = page`):** cửa sổ dài `60` phút + ngắn `5` phút, ngưỡng burn rate `14.4x` (tiêu thụ `2%` budget trong `1` giờ; đối chiếu sự cố `fast_burn` trên `results/alerts.json` có `error_ratio = 0.25`, `duration_min = 60`, `budget_consumed = 0.0466` sẽ kích hoạt page nhanh).
+- **Slow burn (`severity = page`):** cửa sổ dài `360` phút + ngắn `30` phút, ngưỡng burn rate `6.0x` (tiêu thụ `5%` budget trong `6` giờ; đối chiếu `slow_burn` trên `results/alerts.json` có `error_ratio = 0.08`, `duration_min = 360`, `budget_consumed = 0.024` được phát hiện sớm hơn so với chỉ nhìn `5m` đơn lẻ).
+- **Chronic burn (`severity = ticket`):** cửa sổ dài `4320` phút (3 ngày) hoặc `1440` phút, ngưỡng burn rate khoảng `1.0x–1.5x` (tiêu thụ dần `20%–30%` budget theo nhiều ngày; đối chiếu `chronic` trên `results/alerts.json` có `error_ratio = 0.02`, `duration_min = 4320`, `budget_consumed = 0.1913` nên tạo `ticket` thay vì page liên tục). Bỏ qua `blip` ngắn (`<= 3` phút, `budget_consumed = 0.0029`) bằng cửa sổ dài đủ rộng (`>= 30–60` phút).
 
-**E2.** Runbook cảnh báo page nhanh: _(điền)_
+**E2.** Runbook cảnh báo page nhanh: Khi nhận cảnh báo `page` (`fast_burn` / `slow_burn`): (1) Kiểm tra ngay dashboard/span (`results/baseline.spans.jsonl` / `results/chaos.json`) để tách lỗi do `429` rate-limit, lỗi `5xx` từ model chính (`main-large`), hay độ trễ `TTFT`/`TPOT` tăng cao; (2) Xác nhận `CircuitBreaker` có mở mạch đúng cho model lỗi và `fallback_model` (`fallback-small`) có đang gánh tải an toàn không; (3) Kiểm tra lưu lượng theo tenant (`shop` vs `noisy`) xem có tenant nào bắn vượt `TokenBucket` hoặc `should_shed` đang xả `503` quá mạnh không; (4) Nếu nguyên nhân là saturation tải hoặc hỏng model chính, scale thêm replica/cô lập tenant lỗi và cập nhật trạng thái sự cố sau mỗi 15–30 phút.
 
-**E3.** Postmortem sự cố `fast_burn` (≤ 1 trang): _(điền)_
+**E3.** Postmortem sự cố `fast_burn` (≤ 1 trang):
+- **Tóm tắt:** Sự cố `fast_burn` (`start_min = 7800`, `duration_min = 60` phút, `error_ratio = 0.25`, tiêu thụ `0.0466` = `4.66%` error budget 30 ngày trên `results/alerts.json`) làm tỷ lệ lỗi tăng vọt trong 1 giờ.
+- **Tác động:** Tiêu tốn gần `4.66%` ngân sách lỗi của toàn chu kỳ 30 ngày chỉ trong `60` phút, đe dọa `availability` (`0.99`) và `p95 TTFT` (`<= 800 ms`) nếu kéo dài.
+- **Nguyên nhân gốc rễ (kịch bản mô phỏng):** Tỷ lệ lỗi đầu ra tăng cao (`error_ratio = 0.25`) trong cửa sổ 60 phút; nếu không có retry có kiểm soát, circuit breaker, và fallback model, các request thất bại sẽ làm suy giảm trực tiếp availability và xếp hàng chờ.
+- **Khắc phục & phòng ngừa:** Bật retry có backoff + full jitter (`is_retryable`, `backoff_delay`), cấu hình `CircuitBreaker` (`closed` → `open` → `half-open` 1 probe), dùng `fallback_model`, bổ sung luật cảnh báo `fast_burn` (cửa sổ dài `60m` + ngắn `5m`, burn rate `14.4x`) thay cho luật `5m` dễ nhiễu, và diễn tập chaos định kỳ.
 
 ## Ghi chú dùng AI
 
-_(điền)_
+Sử dụng AI hỗ trợ giải thích cơ chế resilience, rà soát lỗi logic ban đầu ở `backoff_delay` (`2 ** (idx - 10)` và biên `rng.uniform`), gợi ý cấu trúc B1/B2/C1/C2 và đối chiếu/tổng hợp số liệu từ `results/` vào `submission/REPORT.md`; trực tiếp chạy thực nghiệm trên môi trường cục bộ, kiểm tra `labkit`, xác nhận số liệu và chịu trách nhiệm toàn bộ bài nộp.
